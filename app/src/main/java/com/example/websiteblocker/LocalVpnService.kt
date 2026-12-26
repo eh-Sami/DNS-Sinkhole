@@ -1,14 +1,23 @@
 package com.example.websiteblocker
 
+import android.app.KeyguardManager
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import android.util.LruCache
@@ -27,6 +36,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class LocalVpnService : VpnService() {
+
+    enum class RunState {
+        STOPPED,
+        ACTIVE,
+        PAUSED_LOCKED,
+        PAUSED_OFFLINE,
+        PAUSED_BOTH
+    }
 
     data class DnsStats(
         val blocked: Long = 0L,
@@ -83,6 +100,21 @@ class LocalVpnService : VpnService() {
         private val _isRunningState = MutableStateFlow(false)
         val isRunningState: StateFlow<Boolean> = _isRunningState.asStateFlow()
 
+        private val _runState = MutableStateFlow(RunState.STOPPED)
+        val runState: StateFlow<RunState> = _runState.asStateFlow()
+
+        internal fun resolveRunState(
+            serviceActive: Boolean,
+            isUnlocked: Boolean,
+            hasInternet: Boolean
+        ): RunState = when {
+            !serviceActive -> RunState.STOPPED
+            !isUnlocked && !hasInternet -> RunState.PAUSED_BOTH
+            !isUnlocked -> RunState.PAUSED_LOCKED
+            !hasInternet -> RunState.PAUSED_OFFLINE
+            else -> RunState.ACTIVE
+        }
+
         private val blockedCount = AtomicLong(0L)
         private val cachedCount = AtomicLong(0L)
         private val forwardedCount = AtomicLong(0L)
@@ -111,13 +143,74 @@ class LocalVpnService : VpnService() {
     @Volatile
     private var upstreamReaderThread: Thread? = null
 
+    private val isServiceActive = AtomicBoolean(false)
     private val isRunning = AtomicBoolean(false)
+    private val stateLock = Any()
     private val writeLock = Any()
     private val socketLock = Any()
     @Volatile
     private var lastSocketRecreateMs: Long = 0L
     private val nextUpstreamTxId = AtomicInteger(1)
     private val pendingQueries = ConcurrentHashMap<Int, PendingQuery>()
+
+    private val validatedNetworks = ConcurrentHashMap.newKeySet<Network>()
+    @Volatile
+    private var hasInternetConnection: Boolean = false
+    @Volatile
+    private var isDeviceUnlocked: Boolean = false
+    @Volatile
+    private var isScreenReceiverRegistered: Boolean = false
+    @Volatile
+    private var isNetworkCallbackRegistered: Boolean = false
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!isServiceActive.get()) return
+            when (intent?.action) {
+                Intent.ACTION_USER_PRESENT,
+                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_SCREEN_OFF -> {
+                    isDeviceUnlocked = computeIsDeviceUnlocked()
+                    evaluateAndApplyState()
+                }
+            }
+        }
+    }
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            validatedNetworks.add(network)
+            if (!hasInternetConnection) {
+                hasInternetConnection = true
+                evaluateAndApplyState()
+            }
+        }
+
+        override fun onLost(network: Network) {
+            validatedNetworks.remove(network)
+            val online = validatedNetworks.isNotEmpty()
+            if (hasInternetConnection != online) {
+                hasInternetConnection = online
+                evaluateAndApplyState()
+            }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            val isValidated = networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            if (isValidated) {
+                validatedNetworks.add(network)
+            } else {
+                validatedNetworks.remove(network)
+            }
+            val online = validatedNetworks.isNotEmpty()
+            if (hasInternetConnection != online) {
+                hasInternetConnection = online
+                evaluateAndApplyState()
+            }
+        }
+    }
 
     private val dnsCache = LruCache<String, CacheEntry>(MAX_CACHE_ENTRIES)
     @Volatile
@@ -135,14 +228,27 @@ class LocalVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        if (isRunning.get()) {
+        if (isServiceActive.get()) {
+            evaluateAndApplyState()
             return START_STICKY
         }
 
         resetStats()
+        isServiceActive.set(true)
         _isRunningState.value = true
-        startForegroundNotification()
-        startVpn()
+
+        // Snapshot current conditions before bringing up watchers
+        isDeviceUnlocked = computeIsDeviceUnlocked()
+        hasInternetConnection = computeHasValidatedInternet()
+        val initialState = resolveRunState(
+            serviceActive = true,
+            isUnlocked = isDeviceUnlocked,
+            hasInternet = hasInternetConnection
+        )
+        _runState.value = initialState
+        startForegroundNotification(initialState)
+        registerWatchers()
+        evaluateAndApplyState()
         return START_STICKY
     }
 
@@ -152,14 +258,22 @@ class LocalVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        isServiceActive.set(false)
+        unregisterWatchers()
         _isRunningState.value = false
+        _runState.value = RunState.STOPPED
         stopVpn()
         super.onDestroy()
     }
 
     private fun stopVpnAndSelf() {
-        _isRunningState.value = false
-        stopVpn()
+        synchronized(stateLock) {
+            isServiceActive.set(false)
+            unregisterWatchers()
+            _isRunningState.value = false
+            _runState.value = RunState.STOPPED
+            stopVpn()
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
@@ -169,7 +283,123 @@ class LocalVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun startForegroundNotification() {
+    private fun computeIsDeviceUnlocked(): Boolean {
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isInteractive = powerManager?.isInteractive ?: true
+        val isLocked = keyguardManager?.isKeyguardLocked ?: false
+        return isInteractive && !isLocked
+    }
+
+    private fun computeHasValidatedInternet(): Boolean {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val activeNetwork = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(activeNetwork) ?: return false
+        val valid = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+        if (valid) {
+            validatedNetworks.add(activeNetwork)
+        }
+        return valid
+    }
+
+    private fun registerWatchers() {
+        if (!isScreenReceiverRegistered) {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_USER_PRESENT)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(screenStateReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(screenStateReceiver, filter)
+            }
+            isScreenReceiverRegistered = true
+        }
+
+        if (!isNetworkCallbackRegistered) {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val request = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+                try {
+                    cm.registerNetworkCallback(request, networkCallback)
+                    isNetworkCallbackRegistered = true
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to register network callback", e)
+                }
+            }
+        }
+    }
+
+    private fun unregisterWatchers() {
+        if (isScreenReceiverRegistered) {
+            try {
+                unregisterReceiver(screenStateReceiver)
+            } catch (_: IllegalArgumentException) {
+            }
+            isScreenReceiverRegistered = false
+        }
+
+        if (isNetworkCallbackRegistered) {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                try {
+                    cm.unregisterNetworkCallback(networkCallback)
+                } catch (_: IllegalArgumentException) {
+                }
+            }
+            isNetworkCallbackRegistered = false
+        }
+        validatedNetworks.clear()
+    }
+
+    private fun evaluateAndApplyState() {
+        val stateToNotify: RunState?
+        synchronized(stateLock) {
+            val target = resolveRunState(
+                serviceActive = isServiceActive.get(),
+                isUnlocked = isDeviceUnlocked,
+                hasInternet = hasInternetConnection
+            )
+            val previous = _runState.value
+            _runState.value = target
+            stateToNotify = if (target != previous) target else null
+
+            when (target) {
+                RunState.ACTIVE -> {
+                    if (!isRunning.get()) {
+                        Log.i(TAG, "Device unlocked & online — starting VPN tunnel")
+                        startVpn()
+                    }
+                }
+                RunState.PAUSED_LOCKED,
+                RunState.PAUSED_OFFLINE,
+                RunState.PAUSED_BOTH -> {
+                    if (isRunning.get()) {
+                        Log.i(TAG, "Pausing VPN tunnel ($target)")
+                        stopVpn()
+                    }
+                }
+                RunState.STOPPED -> {
+                    if (isRunning.get()) {
+                        stopVpn()
+                    }
+                }
+            }
+        }
+
+        if (stateToNotify != null && isServiceActive.get()) {
+            updateForegroundNotification(stateToNotify)
+        }
+    }
+
+    private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
@@ -182,7 +412,9 @@ class LocalVpnService : VpnService() {
             val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             notificationManager.createNotificationChannel(channel)
         }
+    }
 
+    private fun buildNotification(state: RunState): Notification {
         val openAppIntent = PendingIntent.getActivity(
             this,
             0,
@@ -197,23 +429,41 @@ class LocalVpnService : VpnService() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("DNS Sinkhole active")
-            .setContentText("Filtering DNS locally on-device")
+        val (title, text) = when (state) {
+            RunState.ACTIVE -> "DNS Sinkhole active" to "Filtering DNS locally on-device"
+            RunState.PAUSED_LOCKED -> "DNS Sinkhole paused" to "Device is locked · will resume on unlock"
+            RunState.PAUSED_OFFLINE -> "DNS Sinkhole paused" to "No internet · will resume when online"
+            RunState.PAUSED_BOTH -> "DNS Sinkhole paused" to "Locked & offline · waiting to resume"
+            RunState.STOPPED -> "DNS Sinkhole stopped" to "Protection is off"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setContentIntent(openAppIntent)
             .addAction(0, "Stop", stopIntent)
             .setOngoing(true)
             .setSilent(true)
+            .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .build()
+    }
 
+    private fun startForegroundNotification(initialState: RunState) {
+        ensureNotificationChannel()
+        val notification = buildNotification(initialState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+    }
+
+    private fun updateForegroundNotification(state: RunState) {
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
     }
 
     private fun startVpn() {
@@ -344,11 +594,9 @@ class LocalVpnService : VpnService() {
                 Log.e(TAG, "Exception in VPN run loop", e)
             }
         } finally {
-            // Only tear down service state if this thread is still the active VPN thread
-            if (vpnThread === currentThread) {
-                _isRunningState.value = false
-                stopVpn()
-                stopSelf()
+            // Only tear down the service if this tunnel exited unexpectedly (not a deliberate pause)
+            if (vpnThread === currentThread && isRunning.get()) {
+                stopVpnAndSelf()
             }
         }
     }

@@ -70,11 +70,13 @@ fun MainScreen(
     modifier: Modifier = Modifier
 ) {
     val isVpnRunning by LocalVpnService.isRunningState.collectAsState()
+    val vpnRunState by LocalVpnService.runState.collectAsState()
     val blockedDomains by BlocklistManager.blockedDomainsFlow.collectAsState()
     val isBlockingEnabled by BlocklistManager.blockingEnabledFlow.collectAsState()
 
     val protectionState = when {
-        !isVpnRunning -> ProtectionState.OFF
+        !isVpnRunning || vpnRunState == LocalVpnService.RunState.STOPPED -> ProtectionState.OFF
+        vpnRunState != LocalVpnService.RunState.ACTIVE -> ProtectionState.PAUSED
         !isBlockingEnabled -> ProtectionState.PAUSED
         else -> ProtectionState.ACTIVE
     }
@@ -156,6 +158,7 @@ fun MainScreen(
             item {
                 ProtectionCard(
                     state = protectionState,
+                    vpnRunState = vpnRunState,
                     isVpnRunning = isVpnRunning,
                     isBlockingEnabled = isBlockingEnabled,
                     onToggleVpn = { onToggleVpn(!isVpnRunning) },
@@ -313,21 +316,25 @@ private fun TopHeader(state: ProtectionState) {
 @Composable
 private fun ProtectionCard(
     state: ProtectionState,
+    vpnRunState: LocalVpnService.RunState,
     isVpnRunning: Boolean,
     isBlockingEnabled: Boolean,
     onToggleVpn: () -> Unit,
     onToggleFiltering: (Boolean) -> Unit
 ) {
-    val title = when (state) {
-        ProtectionState.ACTIVE -> "Protection is on"
-        ProtectionState.PAUSED -> "Filtering is paused"
-        ProtectionState.OFF -> "Protection is off"
-    }
-
-    val subtitle = when (state) {
-        ProtectionState.ACTIVE -> "Blocking listed domains over local IPv4 & IPv6 DNS."
-        ProtectionState.PAUSED -> "VPN is running, but all DNS queries are allowed."
-        ProtectionState.OFF -> "Start the local VPN to filter DNS requests on-device."
+    val (title, subtitle) = when {
+        state == ProtectionState.OFF ->
+            "Protection is off" to "Start the local VPN to filter DNS requests on-device."
+        vpnRunState == LocalVpnService.RunState.PAUSED_LOCKED ->
+            "Paused · Device locked" to "Resumes automatically when you unlock your phone."
+        vpnRunState == LocalVpnService.RunState.PAUSED_OFFLINE ->
+            "Paused · No internet" to "Resumes automatically when connected to the internet."
+        vpnRunState == LocalVpnService.RunState.PAUSED_BOTH ->
+            "Paused · Locked & offline" to "Resumes when unlocked with an internet connection."
+        !isBlockingEnabled ->
+            "Filtering is paused" to "VPN is running, but all DNS queries are allowed."
+        else ->
+            "Protection is on" to "Active while unlocked and online (IPv4 & IPv6 DNS)."
     }
 
     val borderColor by animateColorAsState(
