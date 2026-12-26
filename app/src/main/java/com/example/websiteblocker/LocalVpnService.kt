@@ -16,6 +16,8 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -163,14 +165,66 @@ class LocalVpnService : VpnService() {
     @Volatile
     private var isNetworkCallbackRegistered: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var unlockCheckIndex = 0
+    private val unlockCheckDelaysMs = longArrayOf(350L, 650L, 1_000L, 1_500L, 2_000L)
+    private val unlockCheckRunnable: Runnable = Runnable {
+        if (!isServiceActive.get()) return@Runnable
+        val unlocked = computeIsDeviceUnlocked()
+        if (unlocked) {
+            isDeviceUnlocked = true
+            evaluateAndApplyState()
+            return@Runnable
+        }
+        val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (powerManager?.isInteractive == false) {
+            return@Runnable
+        }
+        scheduleNextUnlockCheck()
+    }
+
+    private fun scheduleUnlockChecks() {
+        cancelUnlockChecks()
+        unlockCheckIndex = 0
+        scheduleNextUnlockCheck()
+    }
+
+    private fun scheduleNextUnlockCheck() {
+        if (unlockCheckIndex >= unlockCheckDelaysMs.size) return
+        val delayMs = unlockCheckDelaysMs[unlockCheckIndex++]
+        mainHandler.postDelayed(unlockCheckRunnable, delayMs)
+    }
+
+    private fun cancelUnlockChecks() {
+        mainHandler.removeCallbacks(unlockCheckRunnable)
+        unlockCheckIndex = 0
+    }
+
     private val screenStateReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (!isServiceActive.get()) return
             when (intent?.action) {
-                Intent.ACTION_USER_PRESENT,
-                Intent.ACTION_SCREEN_ON,
+                Intent.ACTION_USER_PRESENT -> {
+                    cancelUnlockChecks()
+                    val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    // ACTION_USER_PRESENT explicitly signals unlock; don't lose a race if isKeyguardLocked lags behind.
+                    isDeviceUnlocked = powerManager?.isInteractive ?: true
+                    evaluateAndApplyState()
+                }
+                Intent.ACTION_SCREEN_ON -> {
+                    val unlocked = computeIsDeviceUnlocked()
+                    isDeviceUnlocked = unlocked
+                    evaluateAndApplyState()
+                    if (unlocked) {
+                        cancelUnlockChecks()
+                    } else {
+                        // Fallback for Face Unlock / biometric OEMs that delay or omit ACTION_USER_PRESENT.
+                        scheduleUnlockChecks()
+                    }
+                }
                 Intent.ACTION_SCREEN_OFF -> {
-                    isDeviceUnlocked = computeIsDeviceUnlocked()
+                    cancelUnlockChecks()
+                    isDeviceUnlocked = false
                     evaluateAndApplyState()
                 }
             }
@@ -338,6 +392,7 @@ class LocalVpnService : VpnService() {
     }
 
     private fun unregisterWatchers() {
+        cancelUnlockChecks()
         if (isScreenReceiverRegistered) {
             try {
                 unregisterReceiver(screenStateReceiver)
